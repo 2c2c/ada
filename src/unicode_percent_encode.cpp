@@ -34,8 +34,11 @@
 // contains the CPU check. A target("ssse3") function can use SSSE3 in its
 // prologue, before any check inside it would run.
 #define ADA_UNICODE_SIMD __attribute__((target("ssse3"), noinline))
+#define ADA_UNICODE_SIMD_INLINE \
+  __attribute__((target("ssse3"), always_inline)) inline
 #else
 #define ADA_UNICODE_SIMD ada_really_inline
+#define ADA_UNICODE_SIMD_INLINE ada_really_inline
 #endif
 
 #ifdef ADA_REGULAR_VISUAL_STUDIO
@@ -102,7 +105,16 @@ struct ssse3_percent_tables {
   __m128i zero;
 };
 
-ADA_UNICODE_SIMD ssse3_percent_tables
+ADA_UNICODE_SIMD_INLINE bool high_half_all_ones(
+    const uint8_t character_set[]) noexcept {
+  uint64_t hi0 = 0;
+  uint64_t hi1 = 0;
+  std::memcpy(&hi0, character_set + 16, 8);
+  std::memcpy(&hi1, character_set + 24, 8);
+  return (hi0 & hi1) == ~uint64_t(0);
+}
+
+ADA_UNICODE_SIMD_INLINE ssse3_percent_tables
 load_ssse3_percent_tables(const uint8_t character_set[]) noexcept {
   ssse3_percent_tables t{};
   t.cs_lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(character_set));
@@ -117,7 +129,7 @@ load_ssse3_percent_tables(const uint8_t character_set[]) noexcept {
   return t;
 }
 
-ADA_UNICODE_SIMD int ssse3_percent_mask(
+ADA_UNICODE_SIMD_INLINE int ssse3_percent_mask(
     __m128i word, const ssse3_percent_tables& tables) noexcept {
   const __m128i idx = _mm_and_si128(_mm_srli_epi16(word, 3), tables.mask_0f);
   const __m128i lo = _mm_shuffle_epi8(tables.cs_lo, idx);
@@ -132,7 +144,29 @@ ADA_UNICODE_SIMD int ssse3_percent_mask(
   return _mm_movemask_epi8(_mm_cmpeq_epi8(hits, tables.zero)) ^ 0xFFFF;
 }
 
-ADA_UNICODE_SIMD void percent_encode_to_ssse3(
+// 6-op fast path when character_set[16..31] is all 0xFF (all WHATWG sets):
+// pshufb(pow2, word) yields 0 for bytes >= 0x80, so (cs_byte & 0) == 0 -> 0xFF.
+ADA_UNICODE_SIMD_INLINE int ssse3_percent_mask_ascii(
+    __m128i word, const ssse3_percent_tables& tables) noexcept {
+  const __m128i idx = _mm_and_si128(_mm_srli_epi16(word, 3), tables.mask_0f);
+  const __m128i cs_byte = _mm_shuffle_epi8(tables.cs_lo, idx);
+  const __m128i bits = _mm_shuffle_epi8(tables.pow2, word);
+  const __m128i hits = _mm_and_si128(cs_byte, bits);
+  return _mm_movemask_epi8(_mm_cmpeq_epi8(hits, bits));
+}
+
+template <bool AsciiHiOnes>
+ADA_UNICODE_SIMD_INLINE int ssse3_mask(
+    __m128i word, const ssse3_percent_tables& tables) noexcept {
+  if constexpr (AsciiHiOnes) {
+    return ssse3_percent_mask_ascii(word, tables);
+  } else {
+    return ssse3_percent_mask(word, tables);
+  }
+}
+
+template <bool AsciiHiOnes>
+ADA_UNICODE_SIMD_INLINE void percent_encode_to_ssse3_impl(
     const char* p, const char* end, const uint8_t character_set[],
     const ssse3_percent_tables& tables, std::string& out) {
   // Pair 16-byte windows so a fully clean 32-byte run is one append.
@@ -140,8 +174,8 @@ ADA_UNICODE_SIMD void percent_encode_to_ssse3(
     const __m128i word0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
     const __m128i word1 =
         _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
-    const int mask0 = ssse3_percent_mask(word0, tables);
-    const int mask1 = ssse3_percent_mask(word1, tables);
+    const int mask0 = ssse3_mask<AsciiHiOnes>(word0, tables);
+    const int mask1 = ssse3_mask<AsciiHiOnes>(word1, tables);
     if ((mask0 | mask1) == 0) {
       out.append(p, 32);
     } else {
@@ -160,7 +194,7 @@ ADA_UNICODE_SIMD void percent_encode_to_ssse3(
   }
   if (p + 16 <= end) {
     const __m128i word = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
-    const int mask = ssse3_percent_mask(word, tables);
+    const int mask = ssse3_mask<AsciiHiOnes>(word, tables);
     if (mask == 0) {
       out.append(p, 16);
     } else {
@@ -169,6 +203,68 @@ ADA_UNICODE_SIMD void percent_encode_to_ssse3(
     p += 16;
   }
   percent_encode_to_scalar(p, end, character_set, out);
+}
+
+ADA_UNICODE_SIMD void percent_encode_to_ssse3(const char* p, const char* end,
+                                              const uint8_t character_set[],
+                                              std::string& out) {
+  const ssse3_percent_tables tables = load_ssse3_percent_tables(character_set);
+  if (high_half_all_ones(character_set)) {
+    percent_encode_to_ssse3_impl<true>(p, end, character_set, tables, out);
+  } else {
+    percent_encode_to_ssse3_impl<false>(p, end, character_set, tables, out);
+  }
+}
+
+template <bool AsciiHiOnes>
+ADA_UNICODE_SIMD_INLINE size_t find_percent_encode_ssse3_impl(
+    const char* data, size_t len, const ssse3_percent_tables& tables) noexcept {
+  size_t i = 0;
+  while (i + 32 <= len) {
+    const int m0 = ssse3_mask<AsciiHiOnes>(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i)), tables);
+    const int m1 = ssse3_mask<AsciiHiOnes>(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i + 16)),
+        tables);
+    if ((m0 | m1) != 0) {
+      if (m0 != 0) {
+        return i + static_cast<size_t>(
+                       trailing_zeroes32(static_cast<uint32_t>(m0)));
+      }
+      return i + 16 +
+             static_cast<size_t>(trailing_zeroes32(static_cast<uint32_t>(m1)));
+    }
+    i += 32;
+  }
+  if (i + 16 <= len) {
+    const int m = ssse3_mask<AsciiHiOnes>(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i)), tables);
+    if (m != 0) {
+      return i +
+             static_cast<size_t>(trailing_zeroes32(static_cast<uint32_t>(m)));
+    }
+    i += 16;
+  }
+  if (i < len) {
+    const size_t tail_pos = len - 16;
+    const int m = ssse3_mask<AsciiHiOnes>(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + tail_pos)),
+        tables);
+    if (m != 0) {
+      return tail_pos +
+             static_cast<size_t>(trailing_zeroes32(static_cast<uint32_t>(m)));
+    }
+  }
+  return len;
+}
+
+ADA_UNICODE_SIMD size_t find_percent_encode_ssse3(
+    const char* data, size_t len, const uint8_t character_set[]) noexcept {
+  const ssse3_percent_tables tables = load_ssse3_percent_tables(character_set);
+  if (high_half_all_ones(character_set)) {
+    return find_percent_encode_ssse3_impl<true>(data, len, tables);
+  }
+  return find_percent_encode_ssse3_impl<false>(data, len, tables);
 }
 #endif  // ADA_UNICODE_SSSE3
 
@@ -240,6 +336,46 @@ ada_really_inline void percent_encode_to_neon(const char* p, const char* end,
   }
   percent_encode_to_scalar(p, end, character_set, out);
 }
+
+size_t find_percent_encode_neon(const char* data, size_t len,
+                                const uint8_t character_set[]) noexcept {
+  const uint8x16x2_t table = load_neon_percent_table(character_set);
+  size_t i = 0;
+  while (i + 32 <= len) {
+    const uint8x16_t hits0 = neon_percent_hits(
+        vld1q_u8(reinterpret_cast<const uint8_t*>(data + i)), table);
+    const uint8x16_t hits1 = neon_percent_hits(
+        vld1q_u8(reinterpret_cast<const uint8_t*>(data + i + 16)), table);
+    if (vmaxvq_u32(vreinterpretq_u32_u8(vorrq_u8(hits0, hits1))) != 0) {
+      if (vmaxvq_u32(vreinterpretq_u32_u8(hits0)) != 0) {
+        return i +
+               static_cast<size_t>(trailing_zeroes32(neon_percent_mask(hits0)));
+      }
+      return i + 16 +
+             static_cast<size_t>(trailing_zeroes32(neon_percent_mask(hits1)));
+    }
+    i += 32;
+  }
+  if (i + 16 <= len) {
+    const uint8x16_t hits = neon_percent_hits(
+        vld1q_u8(reinterpret_cast<const uint8_t*>(data + i)), table);
+    if (vmaxvq_u32(vreinterpretq_u32_u8(hits)) != 0) {
+      return i +
+             static_cast<size_t>(trailing_zeroes32(neon_percent_mask(hits)));
+    }
+    i += 16;
+  }
+  if (i < len) {
+    const size_t tail_pos = len - 16;
+    const uint8x16_t hits = neon_percent_hits(
+        vld1q_u8(reinterpret_cast<const uint8_t*>(data + tail_pos)), table);
+    if (vmaxvq_u32(vreinterpretq_u32_u8(hits)) != 0) {
+      return tail_pos +
+             static_cast<size_t>(trailing_zeroes32(neon_percent_mask(hits)));
+    }
+  }
+  return len;
+}
 #endif  // ADA_NEON
 
 #if ADA_RVV
@@ -283,8 +419,7 @@ void percent_encode_to_wide(const char* p, const char* end,
   // Worst case every byte becomes %XX. Avoids realloc while walking windows.
   out.reserve(out.size() + static_cast<size_t>(end - p) * 3);
 #if ADA_UNICODE_SSSE3
-  const ssse3_percent_tables tables = load_ssse3_percent_tables(character_set);
-  percent_encode_to_ssse3(p, end, character_set, tables, out);
+  percent_encode_to_ssse3(p, end, character_set, out);
 #elif ADA_NEON
   percent_encode_to_neon(p, end, character_set,
                          load_neon_percent_table(character_set), out);
@@ -295,6 +430,28 @@ void percent_encode_to_wide(const char* p, const char* end,
 #endif
 
 }  // namespace
+
+size_t percent_encode_find_simd(const char* data, size_t len,
+                                const uint8_t character_set[]) noexcept {
+#if ADA_UNICODE_SSSE3
+#ifdef ADA_UNICODE_NEED_SSSE3_TARGET
+  static const bool ssse3_supported = __builtin_cpu_supports("ssse3") != 0;
+  if (ssse3_supported) {
+    return find_percent_encode_ssse3(data, len, character_set);
+  }
+#else
+  return find_percent_encode_ssse3(data, len, character_set);
+#endif
+#elif ADA_NEON
+  return find_percent_encode_neon(data, len, character_set);
+#endif
+  for (size_t i = 0; i < len; ++i) {
+    if (character_sets::bit_at(character_set, data[i])) {
+      return i;
+    }
+  }
+  return len;
+}
 
 void percent_encode_suffix(const char* p, const char* end,
                            const uint8_t character_set[], std::string& out) {

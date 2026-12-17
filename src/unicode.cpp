@@ -601,14 +601,26 @@ std::string form_urlencoded_decode(const std::string_view input) {
   return out;
 }
 
+size_t percent_encode_find_simd(const char* data, size_t len,
+                                const uint8_t character_set[]) noexcept;
+
 void percent_encode_suffix(const char* p, const char* end,
                            const uint8_t character_set[], std::string& out);
 
-std::string percent_encode(const std::string_view input,
-                           const uint8_t character_set[]) {
-  auto pointer = std::ranges::find_if(input, [character_set](const char c) {
+ada_really_inline std::string_view::const_iterator find_percent_encode(
+    const std::string_view input, const uint8_t character_set[]) noexcept {
+  if (input.size() >= 16) {
+    return input.begin() +
+           percent_encode_find_simd(input.data(), input.size(), character_set);
+  }
+  return std::ranges::find_if(input, [character_set](const char c) {
     return character_sets::bit_at(character_set, c);
   });
+}
+
+std::string percent_encode(const std::string_view input,
+                           const uint8_t character_set[]) {
+  auto pointer = find_percent_encode(input, character_set);
   // Optimization: Don't iterate if percent encode is not required
   if (pointer == input.end()) {
     return std::string(input);
@@ -638,9 +650,7 @@ bool percent_encode(const std::string_view input, const uint8_t character_set[],
                     std::string& out) {
   ada_log("percent_encode ", input, " to output string while ",
           append ? "appending" : "overwriting");
-  auto pointer = std::ranges::find_if(input, [character_set](const char c) {
-    return character_sets::bit_at(character_set, c);
-  });
+  auto pointer = find_percent_encode(input, character_set);
   ada_log("percent_encode done checking, moved to ",
           std::distance(input.begin(), pointer));
 
@@ -658,11 +668,16 @@ bool percent_encode(const std::string_view input, const uint8_t character_set[],
   out.append(input.data(), std::distance(input.begin(), pointer));
   ada_log("percent_encode processing ", std::distance(pointer, input.end()),
           " bytes");
-  for (; pointer != input.end(); pointer++) {
-    if (character_sets::bit_at(character_set, *pointer)) {
-      out.append(character_sets::hex + uint8_t(*pointer) * 4, 3);
-    } else {
-      out += *pointer;
+  if (static_cast<size_t>(input.end() - pointer) >= 48) {
+    percent_encode_suffix(&*pointer, input.data() + input.size(), character_set,
+                          out);
+  } else {
+    for (; pointer != input.end(); pointer++) {
+      if (character_sets::bit_at(character_set, *pointer)) {
+        out.append(character_sets::hex + uint8_t(*pointer) * 4, 3);
+      } else {
+        out += *pointer;
+      }
     }
   }
   return true;
