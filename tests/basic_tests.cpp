@@ -893,6 +893,42 @@ TEST(basic_tests, percent_encode_template_append_and_replace) {
                             scalar_percent_encode(long_dirty, query));
 }
 
+TEST(basic_tests, percent_encode_custom_bitmap_and_simd_boundaries) {
+  // Custom bitmap whose upper half [0x80..0xFF] is NOT all-ones, exercising
+  // the full 256-bit SIMD fallback path alongside the WHATWG fast path.
+  uint8_t custom_cs[32]{};
+  custom_cs[static_cast<uint8_t>('!') >> 3] |=
+      uint8_t(1u << (static_cast<uint8_t>('!') & 7));
+  custom_cs[0x99u >> 3] |= uint8_t(1u << (0x99u & 7));
+
+  for (size_t len : {size_t(0), size_t(1), size_t(15), size_t(16), size_t(17),
+                     size_t(31), size_t(32), size_t(33), size_t(47), size_t(48),
+                     size_t(64), size_t(96)}) {
+    // High bytes like 0x80 and 0xFF are NOT encoded in custom_cs.
+    std::string clean(len, '\x80');
+    ASSERT_EQ(ada::unicode::percent_encode(clean, custom_cs), clean);
+    std::string out;
+    ASSERT_FALSE(ada::unicode::percent_encode<true>(clean, custom_cs, out));
+
+    if (len > 0) {
+      for (size_t pos : {size_t(0), len / 2, len - 1}) {
+        std::string with_ascii = clean;
+        with_ascii[pos] = '!';
+        ASSERT_EQ(ada::unicode::percent_encode(with_ascii, custom_cs),
+                  scalar_percent_encode(with_ascii, custom_cs));
+        std::string with_high = clean;
+        with_high[pos] = char(0x99);
+        ASSERT_EQ(ada::unicode::percent_encode(with_high, custom_cs),
+                  scalar_percent_encode(with_high, custom_cs));
+        std::string append_res;
+        ASSERT_TRUE(ada::unicode::percent_encode<true>(with_high, custom_cs,
+                                                       append_res));
+        ASSERT_EQ(append_res, scalar_percent_encode(with_high, custom_cs));
+      }
+    }
+  }
+}
+
 // Regression: try_can_parse_absolute_fast returned true for a valid IPv4 host
 // without validating the port. For "wS://1.3.3.51.:+" the host "1.3.3.51."
 // passes the IPv4 fast path, but the port "+" is not a valid digit, so the
